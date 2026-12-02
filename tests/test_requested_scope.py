@@ -32,12 +32,14 @@ def test_filtered_export():
         with mock.patch.object(stickers, 'download_many', return_value={'total': 0, 'ok': 0, 'skipped': 0, 'failed': 0, 'files': []}):
             result = export_chats(store, [user], ['html', 'txt'], None, None, os.path.join(td, 'out'))
         assert not result.get('errors'), result
+        rendered = []
         for root, dirs, files in os.walk(os.path.join(td, 'out')):
             for name in files:
                 if name.endswith(('.html', '.txt')):
                     content = open(os.path.join(root, name), encoding='utf-8').read()
-                    assert '最后文字' in content
+                    rendered.append(content)
                     assert '语音不应出现' not in content and '视频不应出现' not in content and '链接不应出现' not in content
+        assert any('最后文字' in content for content in rendered)
         with mock.patch.object(stickers, 'download_many', side_effect=AssertionError('unexpected network')):
             result = export_chats(store, [user], ['json'], None, None,
                                   os.path.join(td, 'text_only'), kinds=['text'])

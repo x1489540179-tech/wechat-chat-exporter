@@ -1016,10 +1016,13 @@ box-shadow:0 20px 60px rgba(0,0,0,.5);object-fit:contain;background:#fff}}
     for m in msgs:
         kind = m.get('kind', 'text')
         if m['sender'] in ('系统', '') or kind in ('system', 'pat', 'unsupported'):
-            parts.append(f'<div class="sys">{esc(m["time"])} {linkify(m["text"])}</div>')
+            missing = ' <span class="missing">[媒体文件缺失]</span>' if m.get('media_missing') else ''
+            parts.append(f'<div class="sys">{esc(m["time"])} {linkify(m["text"])}{missing}</div>')
             continue
         cls = 'msg me' if m['sender'] == '我' else 'msg'
         body = _rich_body(m, uri_fn)
+        if kind == 'image' and not m.get('media') and m.get('media_missing'):
+            body += '<br><span class="missing">[图片文件缺失]</span>'
         # 表情在 _rich_body 内渲染，避免重复输出一张图
         if m['media'] and kind != 'sticker':
             uri = uri_fn(m['media'])
@@ -1239,6 +1242,8 @@ def _export_stickers(store, msgs, progress=None):
         c = m.get('content') or {}
         if (m.get('kind') == 'sticker' or c.get('kind') == 'sticker') and not m.get('media'):
             m['media'] = attach(c)
+            if m['media']:
+                m['media_missing'] = False
         for r in c.get('records') or []:
             if r.get('kind') == 'sticker' and not r.get('media'):
                 r['media'] = attach(r)
@@ -1435,12 +1440,24 @@ def export_chats(store, targets, formats, since, until, out_dir,
         msgs_rel = _relativize(msgs, media_map) if archive else msgs
         chat_files = []
 
+        # Archive a machine-readable, account-bound record even if JSON was
+        # not selected as an output format, so a later export can be merged.
+        # Some third-party/test stores have no account ID; their normal export
+        # must still work but cannot be advertised as safely mergeable.
+        if archive and getattr(store, 'my_wxid', ''):
+            from app.core.merge import write_merge_sidecar
+            sidecar = write_merge_sidecar(chat_dir, username, store.my_wxid, msgs_rel)
+            files.append(sidecar)
+            chat_files.append(sidecar)
+
         if 'txt' in formats:
             p = prefix + '.txt'
             with open(p, 'w', encoding='utf-8') as f:
                 f.write(f'{name} 聊天记录（{len(msgs)} 条）\n\n')
                 for m in msgs:
                     line = m['text']
+                    if m.get('media_missing') and m.get('kind') in ('image', 'sticker'):
+                        line += ' [媒体文件缺失]'
                     url = (m.get('content') or {}).get('url') or ''
                     if url and url not in line:
                         line += f' {url}'
@@ -1461,6 +1478,8 @@ def export_chats(store, targets, formats, since, until, out_dir,
                 w.writerow(['时间', '发送者', '类型', '内容', '媒体'])
                 for m in msgs_rel:
                     content_text = m['text']
+                    if m.get('media_missing') and m.get('kind') in ('image', 'sticker'):
+                        content_text += ' [媒体文件缺失]'
                     url = (m.get('content') or {}).get('url') or ''
                     if url and url not in content_text:
                         content_text += f' {url}'
@@ -1469,9 +1488,10 @@ def export_chats(store, targets, formats, since, until, out_dir,
             files.append(p)
             chat_files.append(p)
         if 'html' in formats:
-            write_html(html_path, name, msgs, uri_fn)
-            files.append(html_path)
-            chat_files.append(html_path)
+            from app.core.date_pagination import write_daily_html
+            html_files = write_daily_html(html_path, name, msgs, uri_fn)
+            files.extend(html_files)
+            chat_files.extend(html_files)
 
         if archive:
             manifest = {

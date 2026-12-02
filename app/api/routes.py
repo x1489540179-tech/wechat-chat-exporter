@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from app import __version__
 from app.config import (BASE_DIR as CONFIG_BASE_DIR, load_config, save_config, account_paths,
                         export_dir_display)
-from app.core import discovery, keys, decrypt, media, prepare, stickers, tools, diagnostics, privacy, search, gallery
+from app.core import discovery, keys, decrypt, media, prepare, stickers, tools, diagnostics, privacy, search, gallery, session_selection, merge
 from app.core.export import ChatStore, export_chats
 from app.core.textutil import clean_url
 from app.core.jobs import JobManager, JobBusy
@@ -85,8 +85,20 @@ class AccountBody(BaseModel):
     account: str
 
 
+class SessionsBody(AccountBody):
+    session_type: str = 'all'
+
+
+class CoreBody(AccountBody):
+    core_only: bool = False
+
+
 class UrlBody(BaseModel):
     url: str
+
+
+class FolderBody(BaseModel):
+    purpose: str = 'wechat'
 
 
 class ExportBody(BaseModel):
@@ -98,6 +110,11 @@ class ExportBody(BaseModel):
     archive: bool = True
     kinds: list[str] = ['text', 'image', 'sticker']
     allow_sticker_download: bool = False
+
+
+class MergeBody(ExportBody):
+    archive_dir: str
+    allow_unverified_account: bool = False
 
 
 class MediaBody(BaseModel):
@@ -343,15 +360,16 @@ def create_app(token: str = ''):
         return discovery.locate_wechat_roots()
 
     @app.post('/api/pick-folder')
-    def pick_folder():
+    def pick_folder(body: FolderBody | None = None):
         try:
             import tkinter as tk
             from tkinter import filedialog
             root = tk.Tk()
             root.withdraw()
             root.attributes('-topmost', True)
-            path = filedialog.askdirectory(
-                title='选择微信数据目录或其上级目录（会自动递归查找 wxid 账号）')
+            title = ('选择已有的单个会话归档文件夹' if body and body.purpose == 'archive'
+                     else '选择微信数据目录或其上级目录（会自动递归查找 wxid 账号）')
+            path = filedialog.askdirectory(title=title)
             root.destroy()
             return {'path': path or ''}
         except Exception as e:  # noqa: BLE001
@@ -387,7 +405,7 @@ def create_app(token: str = ''):
         return start_job('keys', run)
 
     @app.post('/api/core')
-    def start_core(body: AccountBody):
+    def start_core(body: CoreBody):
         """解密会话索引与消息库（第 3 步加载会话、预览用）"""
         c = cfg()
         acc = get_account(c, body.account)
@@ -398,7 +416,7 @@ def create_app(token: str = ''):
 
         def run(job):
             data = json.loads(keys_file.read_text(encoding='utf-8'))
-            rels = decrypt.chat_db_rels(acc['db_dir'])
+            rels = list(decrypt.CORE_DB_RELS) if body.core_only else decrypt.chat_db_rels(acc['db_dir'])
             missing_keys = [r for r in rels if r not in data['keys']]
             job.update(2, '正在解密会话索引与消息库...')
             res = decrypt.decrypt_all(
@@ -561,20 +579,20 @@ def create_app(token: str = ''):
         return {'sessions': items}
 
     @app.post('/api/sessions/refresh')
-    def start_sessions_refresh(body: AccountBody):
+    def start_sessions_refresh(body: SessionsBody):
         """解析会话列表（后台任务，带进度）；完成后返回完整列表
 
         数据量大时首屏统计消息数可能持续较久，由前端轮询任务进度并显示进度条。
         """
+        if body.session_type not in ('all', 'group', 'single', 'public'):
+            raise HTTPException(400, '会话类型无效')
         c = cfg()
         acc = get_account(c, body.account)
 
         def run(job):
             store = make_store(c, acc)
-            items = store.sessions_with_counts(
-                progress=lambda p, m='': job.update(p, m))
-            items.sort(key=lambda x: (x['count'] == 0, -x['count']))
-            return {'sessions': items}
+            return session_selection.list_sessions(
+                store, body.session_type, progress=lambda p, m='': job.update(p, m))
 
         return start_job('sessions', run)
 
@@ -634,6 +652,38 @@ def create_app(token: str = ''):
                                   for e in errors[:3])
                 job.update(99, f"{len(errors)} 个会话失败：{detail}")
             job.update(100, f"已生成 {len(result['files'])} 个文件")
+            recent_results.setdefault(acc['folder'], {})['export'] = result
+            return result
+
+        return start_job('export', run)
+
+    @app.post('/api/merge')
+    def start_merge(body: MergeBody):
+        validate_kinds(body.kinds)
+        if len(body.targets) != 1:
+            raise HTTPException(400, '合并时请只选择一个会话')
+        if not body.archive_dir or not os.path.isdir(body.archive_dir):
+            raise HTTPException(400, '请选择已有会话的归档文件夹')
+        if not body.formats or set(body.formats) - {'html', 'txt', 'json', 'csv'}:
+            raise HTTPException(400, '请选择有效的导出格式')
+        for value in (body.since, body.until):
+            if value:
+                try:
+                    datetime.strptime(value, '%Y-%m-%d')
+                except ValueError as exc:
+                    raise HTTPException(400, '日期格式应为 YYYY-MM-DD') from exc
+        if body.since and body.until and body.since > body.until:
+            raise HTTPException(400, '起始日期不能晚于结束日期')
+        c = cfg()
+        acc = get_account(c, body.account)
+
+        def run(job):
+            result = merge.merge_chat_archive(
+                make_store(c, acc), body.targets[0], body.archive_dir,
+                c['export_dir'], body.formats, since=body.since, until=body.until,
+                kinds=body.kinds, allow_sticker_download=body.allow_sticker_download,
+                allow_unverified_account=body.allow_unverified_account,
+                progress=lambda p, m='': job.update(p, m))
             recent_results.setdefault(acc['folder'], {})['export'] = result
             return result
 

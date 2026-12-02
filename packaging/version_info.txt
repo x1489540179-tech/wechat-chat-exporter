@@ -2,8 +2,8 @@
 # 版本信息：与 app/__init__.py 的 __version__ 保持一致
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(0, 3, 6, 0),
-    prodvers=(0, 3, 6, 0),
+    filevers=(2, 0, 0, 0),
+    prodvers=(2, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -19,12 +19,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'TangGod991021'),
             StringStruct('FileDescription', '微信聊天记录导出'),
-            StringStruct('FileVersion', '0.3.6'),
+            StringStruct('FileVersion', '2.0'),
             StringStruct('InternalName', 'WeChatExporter'),
             StringStruct('LegalCopyright', 'MIT License © 2026 TangGod991021'),
             StringStruct('OriginalFilename', 'WeChatExporter.exe'),
             StringStruct('ProductName', 'WeChat Exporter'),
-            StringStruct('ProductVersion', '0.3.6'),
+            StringStruct('ProductVersion', '2.0'),
           ],
         )
       ]

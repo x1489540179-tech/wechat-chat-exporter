@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { darkTheme, dateZhCN, zhCN, createDiscreteApi } from 'naive-ui'
 import {
   AlbumsOutline,
@@ -19,7 +19,7 @@ import {
   SunnyOutline,
 } from '@vicons/ionicons5'
 import { api, fileUrl, waitJob } from './api'
-import MessageContent from './components/MessageContent.vue'
+import ExportFormatPreview from './components/ExportFormatPreview.vue'
 
 const { message: msgLight } = createDiscreteApi(['message'])
 const { message: msgDark } = createDiscreteApi(['message'], {
@@ -88,12 +88,9 @@ function resetSelection() {
   sessions.value = []
   picked.value = []
   localPrepared.value = []
+  messagesRefreshed.value = false
   preparedOptions.value = ''
   exported.value = null
-  previewShow.value = false
-  previewSession.value = null
-  messages.value = []
-  previewHasMore.value = true
   activeJob.value = ''
   jobs.keys = { progress: 0, status: '', message: '', logs: [] }
   jobs.core = { progress: 0, status: '', message: '', logs: [] }
@@ -105,6 +102,10 @@ function resetSelection() {
 }
 
 function selectAccount(a: any) {
+  if (busy.value) {
+    message.warning('任务进行中，请等待完成后切换账号')
+    return
+  }
   if (a.folder !== selected.value) resetSelection()
   selected.value = a.folder
   api.setConfig({ last_account: a.folder }).catch(() => {})
@@ -215,7 +216,7 @@ function runKeysStep() {
   if (!account.value) return null
   // 已提取过密钥时只需补建会话索引，不必再次读取微信内存
   if (account.value.has_keys) {
-    return runJob('core', () => api.startCore(account.value.folder)).then((done) => {
+    return runJob('core', () => api.startCore(account.value.folder, true)).then((done) => {
       if (done) sessionsLoaded.value = false
       return done
     })
@@ -223,12 +224,34 @@ function runKeysStep() {
   return doKeys()
 }
 
-async function ensureCore() {
+const messagesRefreshed = ref(false)
+async function ensureCore(force = false) {
   if (!account.value) return null
-  if (account.value.messages_ready) return true
+  if (!force && account.value.messages_ready) return true
   const done = await runJob('core', () => api.startCore(account.value.folder))
-  if (done) sessionsLoaded.value = false
   return done
+}
+
+async function ensureMessagesReady() {
+  if (!account.value) return false
+  if (messagesRefreshed.value) return true
+  const folder = account.value.folder
+  if (busy.value) {
+    message.warning('有任务正在进行，请等待完成')
+    return false
+  }
+  message.warning('首次查看聊天内容需要解密消息库，请稍候')
+  const done = await ensureCore(true)
+  if (!account.value || account.value.folder !== folder) {
+    message.warning('账号已切换，请重新选择会话后再查看')
+    return false
+  }
+  const incomplete = !!(done?.result?.missing_keys?.length || done?.result?.failed_dbs?.length)
+  if (done && !incomplete) messagesRefreshed.value = true
+  if (incomplete) {
+    message.warning('部分消息库缺少密钥或解密失败，聊天记录可能不完整，请查看准备结果')
+  }
+  return !!done
 }
 
 /** 本次准备须与当前类型和联网选项一致。 */
@@ -277,43 +300,57 @@ function doPrepare() {
 const sessions = ref<any[]>([])
 const sessionsLoaded = ref(false)
 const sessionLoading = ref(false)
+const sessionType = ref<'all' | 'group' | 'single' | 'public'>('all')
+const sessionWarnings = ref<string[]>([])
 const search = ref('')
-const filter = ref<'all' | 'group' | 'single'>('all')
+const filter = ref<'all' | 'group' | 'single' | 'public'>('all')
 const picked = ref<string[]>([])
+const sessionPage = ref(1)
+const sessionPageSize = 50
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return sessions.value.filter((s) => {
-    if (filter.value === 'group' && !s.is_group) return false
-    if (filter.value === 'single' && s.is_group) return false
+    if (filter.value !== 'all' && s.session_type !== filter.value) return false
     if (!q) return true
     return s.name.toLowerCase().includes(q) || s.username.toLowerCase().includes(q)
   })
 })
+const sessionPageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / sessionPageSize)))
+const pagedSessions = computed(() => filtered.value.slice((sessionPage.value - 1) * sessionPageSize, sessionPage.value * sessionPageSize))
+watch([search, filter, sessions], () => { sessionPage.value = 1 })
+
+function setSessionType(value: 'all' | 'group' | 'single' | 'public') {
+  if (value === sessionType.value) return
+  sessionType.value = value
+  sessionsLoaded.value = false
+  sessions.value = []
+  sessionWarnings.value = []
+  picked.value = []
+  filter.value = 'all'
+  search.value = ''
+}
 
 async function loadSessions() {
   if (!account.value || sessionsLoaded.value) return
   const folder = account.value.folder
   sessionLoading.value = true
   try {
-    // 后台任务解析会话并统计消息数，界面按任务进度显示进度条
+    // 只读取会话索引，不在进入会话页前扫描所有消息表。
     const done = await runJob(
       'sessions',
-      () => api.refreshSessions(folder),
+      () => api.refreshSessions(folder, sessionType.value),
       (d) => {
         const items = d?.result?.sessions
         if (items) {
           sessions.value = items
+          sessionWarnings.value = d?.result?.warnings || []
           sessionsLoaded.value = true
         }
       },
       { boot: false },
     )
-    if (done && !sessionsLoaded.value) {
-      const r = await api.sessions(folder)
-      sessions.value = r.sessions
-      sessionsLoaded.value = true
-    }
+    if (done && !sessionsLoaded.value) message.error('会话列表结果无效，请重试')
   } catch (e: any) {
     message.error('读取会话失败：' + e.message)
   } finally {
@@ -349,6 +386,7 @@ async function doTextSearch() {
     message.warning('请输入 1–200 个字符的搜索词')
     return
   }
+  if (!(await ensureMessagesReady())) return
   searchResult.value = null
   const done = await runJob('search',
     () => api.searchText(account.value.folder, [...picked.value], keyword),
@@ -436,15 +474,6 @@ function toggleAllFiltered() {
   }
 }
 
-/* ---------- 聊天预览 ---------- */
-const previewShow = ref(false)
-const previewSession = ref<any>(null)
-const messages = ref<any[]>([])
-const previewLoading = ref(false)
-
-const previewHasMore = ref(true)
-let previewToken = 0
-
 /* ---------- 缓存画廊 ---------- */
 const galleryShow = ref(false)
 const gallerySession = ref<any>(null)
@@ -459,6 +488,7 @@ async function openGallery(s: any) {
     message.warning('请先勾选该会话')
     return
   }
+  if (!(await ensureMessagesReady())) return
   gallerySession.value = s
   galleryItems.value = []
   galleryToken++
@@ -484,58 +514,6 @@ async function loadGallery() {
   } finally { if (token === galleryToken) galleryLoading.value = false }
 }
 
-async function preview(s: any) {
-  const token = ++previewToken
-  previewSession.value = s
-  messages.value = []
-  previewHasMore.value = true
-  previewShow.value = true
-  await fetchMessages(token)
-}
-
-async function loadMore() {
-  if (previewLoading.value || !previewHasMore.value) return
-  const token = ++previewToken
-  await fetchMessages(token)
-}
-
-async function fetchMessages(token: number) {
-  if (!account.value || !previewSession.value) return
-  previewLoading.value = true
-  try {
-    const first = messages.value[0]
-    const r = await api.chat(
-      account.value.folder,
-      previewSession.value.username,
-      100,
-      first ? first.ts : undefined,
-      first ? first.local_id : undefined,
-      first ? first.sort_seq : undefined,
-    )
-    if (token !== previewToken) return
-    messages.value = [...r.messages, ...messages.value]
-    previewHasMore.value = r.has_more !== false && r.messages.length > 0
-  } catch (e: any) {
-    if (token === previewToken) message.error('加载消息失败：' + e.message)
-  } finally {
-    if (token === previewToken) previewLoading.value = false
-  }
-}
-
-function isSystem(m: any) {
-  return m.sender === '系统' || ['system', 'pat', 'unsupported'].includes(m.kind)
-}
-
-
-/* ---------- 转发聊天记录 ---------- */
-const recordShow = ref(false)
-const recordData = ref<any>(null)
-
-function openRecord(content: any) {
-  recordData.value = content
-  recordShow.value = true
-}
-
 /* ---------- 图片 / 表情放大 ---------- */
 const zoomShow = ref(false)
 const zoomSrc = ref('')
@@ -546,67 +524,21 @@ function zoom(src: string) {
   zoomShow.value = true
 }
 
-/** 微信内容可能被多次转义（&amp;amp;、&lt;/url&gt;），打开前统一还原 */
-function deepUnescape(s: string) {
-  let v = s || ''
-  for (let i = 0; i < 3; i++) {
-    const n = v
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;|&apos;/g, "'")
-    if (n === v) break
-    v = n
-  }
-  return v
-}
-
-function cleanHref(u?: string) {
-  const s = deepUnescape((u || '').trim())
-  return s.split(/[\s<>"']/)[0]
-}
-
-function safeHref(u?: string) {
-  const s = cleanHref(u)
-  return s && /^(https?:|mailto:)/i.test(s) ? s : undefined
-}
-
-async function openAttach(path: string) {
-  if (!path) return
-  try {
-    const r = await api.openPath(path)
-    if (!r.ok) message.error('打开失败：' + (r.error || '未知错误'))
-  } catch (e: any) {
-    message.error('打开失败：' + (e?.message || e))
-  }
-}
-
-/**
- * 内嵌 WebView 对 target=_blank 的外链跳转不可靠（尤其 B 站/小红书/网易云等），
- * 统一拦截后交给系统默认浏览器打开。
- */
-async function openExternalLink(e: MouseEvent) {
-  const target = e.target as HTMLElement | null
-  const a = target?.closest?.('a[href]') as HTMLAnchorElement | null
-  if (!a) return
-  const href = cleanHref(a.getAttribute('href') || '')
-  if (!/^(https?:|mailto:)/i.test(href)) return
-  e.preventDefault()
-  e.stopPropagation()
-  try {
-    const r = await api.openUrl(href)
-    if (!r.ok) message.error('打开链接失败：' + (r.error || '未知错误'))
-  } catch (err: any) {
-    message.error('打开链接失败：' + (err?.message || err))
-  }
-}
-
 /* ---------- 导出 ---------- */
 const formats = ref<string[]>(['html'])
 const range = ref<[number, number] | null>(null)
 const exported = ref<any>(null)
-const exportMode = ref<'archive' | 'link'>('archive')
+const exportMode = ref<'archive' | 'link' | 'merge'>('archive')
+const mergeFolder = ref('')
+const mergeLegacyConfirmed = ref(false)
+
+async function chooseMergeFolder() {
+  const result = await api.pickFolder('archive')
+  if (result.path) {
+    mergeFolder.value = result.path
+    mergeLegacyConfirmed.value = false
+  }
+}
 
 async function doExport() {
   if (!account.value) {
@@ -625,14 +557,17 @@ async function doExport() {
     message.warning('请至少选择一种格式')
     return
   }
+  if (exportMode.value === 'merge' && (picked.value.length !== 1 || !mergeFolder.value)) {
+    message.warning('合并时请只选择一个会话，并选择对应的旧归档文件夹')
+    return
+  }
   const toDate = (ms: number) => {
     const d = new Date(ms)
     const p = (n: number) => String(n).padStart(2, '0')
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
   }
   exported.value = null
-  const done = await runJob('export', () =>
-    api.startExport({
+  const request = {
       account: account.value.folder,
       targets: picked.value,
       formats: formats.value,
@@ -641,8 +576,10 @@ async function doExport() {
       archive: exportMode.value === 'archive',
       kinds: messageKinds.value,
       allow_sticker_download: allowStickerDownload.value && messageKinds.value.includes('sticker'),
-    }),
-  )
+  }
+  const done = await runJob('export', () => exportMode.value === 'merge'
+    ? api.startMerge({ ...request, archive_dir: mergeFolder.value, allow_unverified_account: mergeLegacyConfirmed.value })
+    : api.startExport(request))
   if (done?.result) exported.value = done.result
 }
 
@@ -683,10 +620,7 @@ const nextLoading = ref(false)
 
 async function ensureSessions() {
   if (!account.value) return false
-  if (!account.value.messages_ready) {
-    const ok = await ensureCore()
-    if (!ok) return false
-  }
+  if (!account.value.core_ready) return false
   if (!sessionsLoaded.value) await loadSessions()
   return sessionsLoaded.value
 }
@@ -711,6 +645,7 @@ async function next() {
 }
 
 function back() {
+  if (busy.value) return
   step.value = Math.max(1, step.value - 1)
 }
 
@@ -725,6 +660,10 @@ const stepDefs = [
 /** 步骤条支持前进：前置条件不足时用提示说明原因，而不是毫无反应 */
 async function goStep(n: number) {
   if (n === step.value) return
+  if (busy.value) {
+    message.warning('任务进行中，请等待完成后切换步骤')
+    return
+  }
   if (n < step.value) {
     step.value = n
     return
@@ -789,7 +728,7 @@ onMounted(() => {
             </svg>
           </div>
           <div>
-            <div class="title">微信聊天记录导出</div>
+            <div class="title">微信聊天记录导出 <span class="app-version">v{{ boot?.version || '2.0' }}</span></div>
             <div class="sub">本地导出 · 表情按需下载</div>
           </div>
         </div>
@@ -966,6 +905,19 @@ onMounted(() => {
               </div>
             </div>
 
+            <div class="selection-options" style="margin-top: 20px">
+              <div class="option-title">接下来读取的会话类型</div>
+              <p class="hint">先读取会话列表，不逐个统计消息数；更改类型会清除已勾选的会话。私聊包含其他无法识别的非群会话。</p>
+              <n-radio-group :value="sessionType" :disabled="busy || nextLoading" @update:value="setSessionType">
+                <n-space>
+                  <n-radio value="all">全部会话</n-radio>
+                  <n-radio value="single">私聊</n-radio>
+                  <n-radio value="public">公众号</n-radio>
+                  <n-radio value="group">群聊</n-radio>
+                </n-space>
+              </n-radio-group>
+            </div>
+
             <div v-if="activeJob && jobs[activeJob]?.status" class="console">
               <div class="console-head">
                 <span>{{ jobStatusText(jobs[activeJob].status) }}</span>
@@ -1025,7 +977,7 @@ onMounted(() => {
                 :percentage="jobs.sessions.progress || 0"
                 :show-indicator="false"
               />
-              <p class="hint">{{ jobs.sessions.message || '正在读取会话与消息数量…' }}</p>
+              <p class="hint">{{ jobs.sessions.message || '正在读取会话索引…' }}</p>
             </div>
 
             <n-alert v-if="jobs.sessions.status === 'error'" type="error" style="margin-top: 16px">
@@ -1062,6 +1014,7 @@ onMounted(() => {
                   <n-button :type="filter === 'all' ? 'primary' : 'default'" @click="filter = 'all'">全部</n-button>
                   <n-button :type="filter === 'group' ? 'primary' : 'default'" @click="filter = 'group'">群聊</n-button>
                   <n-button :type="filter === 'single' ? 'primary' : 'default'" @click="filter = 'single'">私聊</n-button>
+                  <n-button :type="filter === 'public' ? 'primary' : 'default'" @click="filter = 'public'">公众号</n-button>
                 </n-button-group>
               </div>
             </div>
@@ -1072,6 +1025,14 @@ onMounted(() => {
               </n-checkbox>
               <span class="hint">{{ filtered.length }} 个结果</span>
             </div>
+            <n-alert v-if="sessionWarnings.length" type="warning" style="margin-bottom: 12px">{{ sessionWarnings.join('；') }}</n-alert>
+            <n-alert v-if="jobs.core.result?.missing_keys?.length || jobs.core.result?.failed_dbs?.length" type="warning" style="margin-bottom: 12px">
+              部分消息库缺少密钥或解密失败，搜索和画廊可能不完整；下次查看时会重新尝试刷新。
+            </n-alert>
+            <n-alert v-if="jobs.core.status === 'running'" type="info" style="margin-bottom: 12px">
+              {{ jobs.core.message || '正在解密消息库…' }}（{{ jobs.core.progress || 0 }}%）
+              <n-button size="tiny" tertiary @click="cancelJob('core')">取消</n-button>
+            </n-alert>
             <div class="text-search">
               <div class="option-title">搜索所选会话的文字</div>
               <p class="hint">仅搜索已解密的普通文字，不创建索引。会话较多时可能需要一些时间。</p>
@@ -1114,7 +1075,7 @@ onMounted(() => {
                 :percentage="jobs.sessions.progress || 0"
                 :show-indicator="false"
               />
-              <p class="hint">{{ jobs.sessions.message || '正在读取会话与消息数量…' }}</p>
+              <p class="hint">{{ jobs.sessions.message || '正在读取会话索引…' }}</p>
             </div>
 
             <n-alert v-if="jobs.sessions.status === 'error'" type="error" style="margin-bottom: 12px">
@@ -1127,7 +1088,7 @@ onMounted(() => {
             <n-spin :show="sessionLoading">
               <div class="sessions">
                 <div
-                  v-for="s in filtered"
+                  v-for="s in pagedSessions"
                   :key="s.username"
                   class="sess"
                   :class="{ picked: picked.includes(s.username) }"
@@ -1136,22 +1097,27 @@ onMounted(() => {
                     :checked="picked.includes(s.username)"
                     @update:checked="togglePick(s.username)"
                   />
-                  <div class="avatar sm" @click="preview(s)">{{ initial(s.name) }}</div>
-                  <div class="sess-main" @click="preview(s)">
+                  <div class="avatar sm" @click="togglePick(s.username)">{{ initial(s.name) }}</div>
+                  <div class="sess-main" @click="togglePick(s.username)">
                     <div class="sess-name">
                       {{ s.name }}
                       <n-tag v-if="s.is_group" size="tiny" round>群</n-tag>
+                      <n-tag v-else-if="s.session_type === 'public'" size="tiny" round>公众号</n-tag>
                     </div>
-                    <div class="sess-summary">{{ s.summary || '（无摘要）' }}</div>
                   </div>
                   <div class="sess-side">
-                    <div class="count">{{ s.count }} 条</div>
+                    <div class="count">{{ s.count == null ? '条数未统计' : `${s.count} 条` }}</div>
                     <div class="time">{{ s.last_time_text }}</div>
                   </div>
                   <n-button size="small" secondary :disabled="!picked.includes(s.username)" @click="openGallery(s)">画廊</n-button>
                 </div>
                 <n-empty v-if="!filtered.length && !sessionLoading" description="没有匹配的会话" style="padding: 50px 0" />
               </div>
+              <n-space v-if="sessionPageCount > 1" justify="center" align="center" style="margin-top: 16px">
+                <n-button size="small" :disabled="sessionPage <= 1" @click="sessionPage--">上一页</n-button>
+                <span class="hint">第 {{ sessionPage }} / {{ sessionPageCount }} 页</span>
+                <n-button size="small" :disabled="sessionPage >= sessionPageCount" @click="sessionPage++">下一页</n-button>
+              </n-space>
             </n-spin>
           </section>
 
@@ -1188,7 +1154,7 @@ onMounted(() => {
                 <n-switch v-model:value="allowStickerDownload" :disabled="busy || !messageKinds.includes('sticker')" />
                 <div>
                   <div class="option-title">联网下载缺失表情</div>
-                  <p class="hint">默认关闭，只使用已缓存表情。开启后，预览和导出会访问消息中的腾讯 CDN 地址（不跟随重定向）。</p>
+                  <p class="hint">默认关闭，只使用已缓存表情。开启后，导出会访问消息中的腾讯 CDN 地址（不跟随重定向）。</p>
                 </div>
               </div>
             </div>
@@ -1267,7 +1233,7 @@ onMounted(() => {
             <n-alert v-if="prepared" type="success" style="margin-top: 16px">
               <div class="prepared-done">
                 <span>所选会话的数据已准备完成，可以进入导出。</span>
-                <n-button size="small" type="primary" @click="step = 5">进入导出</n-button>
+                <n-button size="small" type="primary" :disabled="busy" @click="step = 5">进入导出</n-button>
               </div>
             </n-alert>
             <n-alert
@@ -1297,7 +1263,7 @@ onMounted(() => {
             >
               <div class="prepared-done">
                 <span>当前所选会话还没有执行「准备数据」，图片或表情可能缺失。</span>
-                <n-button size="small" secondary @click="step = 4">返回准备</n-button>
+                <n-button size="small" secondary :disabled="busy" @click="step = 4">返回准备</n-button>
               </div>
             </n-alert>
 
@@ -1351,10 +1317,24 @@ onMounted(() => {
                         导出快、不复制媒体；移动目录或换电脑后媒体失效
                       </div>
                     </n-radio>
+                    <n-radio value="merge">
+                      <div class="mode-title">合并已有归档与新记录</div>
+                      <div class="mode-desc">仅支持单个会话；输出新归档，原归档保留</div>
+                    </n-radio>
                   </div>
                 </n-radio-group>
               </n-card>
             </div>
+
+            <n-card v-if="exportMode === 'merge'" title="选择旧会话归档" :bordered="false" class="soft-card" style="margin-top: 16px">
+              <p class="hint">请选择含 messages.json 或“聊天记录.json”的单个会话文件夹。旧版仅 HTML/TXT 无法安全合并；时间范围及类型仅筛选新读取的记录，旧记录全部保留。</p>
+              <n-button secondary :disabled="busy" @click="chooseMergeFolder">选择旧归档文件夹</n-button>
+              <p class="path-text">{{ mergeFolder || '尚未选择' }}</p>
+              <n-checkbox v-model:checked="mergeLegacyConfirmed">旧版 JSON 未记录账号时，我确认该归档属于当前账号和所选会话</n-checkbox>
+              <p class="hint">新旧消息按可用身份和内容比对；读取失败的分库可能被跳过，且 WAL 未合并，无法保证完全去重或记录完整。新归档会包含可用于再次合并的结构化聊天副本，请妥善保管。</p>
+            </n-card>
+
+            <ExportFormatPreview :formats="formats" />
 
             <div class="export-actions">
               <n-button
@@ -1365,7 +1345,7 @@ onMounted(() => {
                 @click="doExport"
               >
                 <template #icon><n-icon><DownloadOutline /></n-icon></template>
-                开始导出
+                {{ exportMode === 'merge' ? '合并并导出' : '开始导出' }}
               </n-button>
               <span v-if="busy && jobs.export.status !== 'running'" class="hint">
                 有任务正在进行，完成后即可导出
@@ -1399,6 +1379,8 @@ onMounted(() => {
             </n-card>
 
             <n-card v-if="exported" title="导出完成" :bordered="false" class="soft-card" style="margin-top: 16px">
+              <p v-if="exported.old_count !== undefined" class="hint">旧记录 {{ exported.old_count }} 条 · 新增 {{ exported.added }} 条 · 识别重复 {{ exported.duplicates }} 条 · 补全媒体 {{ exported.recovered_media }} 条</p>
+              <p v-if="exported.missing_images !== undefined" class="hint">已识别缺失：图片 {{ exported.missing_images }} 条、表情 {{ exported.missing_stickers }} 条；此统计无法证明其他媒体完整。</p>
               <n-alert
                 v-if="exported.errors?.length"
                 type="warning"
@@ -1423,7 +1405,7 @@ onMounted(() => {
         </transition>
 
         <footer class="footer">
-          <n-button v-if="step > 1" quaternary @click="back">
+          <n-button v-if="step > 1" quaternary :disabled="busy" @click="back">
             <template #icon><n-icon><ChevronBackOutline /></n-icon></template>
             上一步
           </n-button>
@@ -1521,121 +1503,6 @@ onMounted(() => {
         </div>
       </n-modal>
 
-      <!-- 聊天预览 -->
-      <n-modal
-        v-model:show="previewShow"
-        preset="card"
-        style="width: 680px; max-width: 92vw"
-        :title="previewSession?.name + ' · 消息预览'"
-        :bordered="false"
-      >
-        <div class="chat-view" @click.capture="openExternalLink">
-          <div v-if="messages.length" style="text-align: center; margin-bottom: 8px">
-            <n-button
-              size="tiny"
-              quaternary
-              :loading="previewLoading"
-              :disabled="!previewHasMore"
-              @click="loadMore"
-            >
-              {{ previewHasMore ? '加载更早的消息' : '已加载全部' }}
-            </n-button>
-          </div>
-          <div
-            v-for="m in messages"
-            :key="m.local_id"
-            class="msg"
-            :class="{ me: m.sender === '我' }"
-          >
-            <template v-if="isSystem(m)">
-              <div class="sys-line">{{ m.time }} {{ m.text }}</div>
-            </template>
-            <template v-else>
-              <div class="meta">{{ m.sender }} · {{ m.time }}</div>
-              <div class="bubble">
-                <MessageContent
-                  :msg="m"
-                  :account="account?.folder"
-                  :allow-sticker-download="allowStickerDownload && messageKinds.includes('sticker')"
-                  @open-record="openRecord"
-                  @zoom="zoom"
-                />
-              </div>
-            </template>
-          </div>
-          <n-empty v-if="!messages.length && !previewLoading" description="没有消息" />
-        </div>
-      </n-modal>
-
-      <!-- 转发聊天记录详情 -->
-      <n-modal
-        v-model:show="recordShow"
-        preset="card"
-        style="width: 600px; max-width: 94vw"
-        :title="recordData?.title || '转发聊天记录'"
-        :bordered="false"
-      >
-        <div class="record-view" @click.capture="openExternalLink">
-          <div
-            v-for="(r, i) in recordData?.records || []"
-            :key="i"
-            class="record-row"
-          >
-            <div class="rr-head">
-              <span class="rr-sender">{{ r.sender }}</span>
-              <span class="rr-time">{{ r.time }}</span>
-            </div>
-            <div v-if="r.kind === 'link'" class="rr-text">
-              <a
-                v-if="safeHref(r.url)"
-                :href="safeHref(r.url)"
-                target="_blank"
-                rel="noopener noreferrer"
-              >{{ r.title || r.text }}</a>
-              <span v-else>{{ r.text }}</span>
-              <div v-if="r.des" class="rr-sub">{{ r.des }}</div>
-            </div>
-            <div v-else class="rr-text">{{ r.text }}</div>
-            <div
-              v-if="r.size || (r.kind === 'file' && !r.file_path)"
-              class="rr-meta"
-            >
-              <span v-if="r.size">{{ r.size }}</span>
-              <span v-if="r.kind === 'file' && !r.file_path">附件未缓存到本地</span>
-            </div>
-            <div v-if="r.kind === 'file' && r.file_path" class="rr-actions">
-              <button class="rr-btn" type="button" @click="openAttach(r.file_path)">打开</button>
-              <a class="rr-btn" :href="fileUrl(r.file_path)" :download="r.file_name || '附件'">
-                下载
-              </a>
-            </div>
-            <video
-              v-if="r.media && r.media.toLowerCase().endsWith('.mp4')"
-              class="rr-img"
-              controls
-              :src="fileUrl(r.media)"
-            />
-            <audio
-              v-else-if="r.media && r.media.toLowerCase().endsWith('.wav')"
-              controls
-              :src="fileUrl(r.media)"
-            />
-            <img
-              v-else-if="r.media"
-              class="rr-img"
-              :class="{ 'rr-sticker': r.kind === 'sticker' }"
-              :src="fileUrl(r.media)"
-              loading="lazy"
-              @click="zoom(fileUrl(r.media))"
-            />
-          </div>
-          <n-empty
-            v-if="!(recordData?.records || []).length"
-            description="该转发记录没有可解析的明细"
-          />
-        </div>
-      </n-modal>
-
       <!-- 图片 / 表情放大 -->
       <div v-if="zoomShow" class="zoom-mask" @click="zoomShow = false">
         <img class="zoom-img" :src="zoomSrc" alt="预览" @click.stop />
@@ -1695,6 +1562,14 @@ html.dark .topbar {
   font-weight: 600;
   line-height: 1.2;
 }
+.app-version {
+  margin-left: 4px;
+  color: #16804b;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+html.dark .app-version { color: #70d6a2; }
 .sub {
   font-size: 12px;
   opacity: 0.55;

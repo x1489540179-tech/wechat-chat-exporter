@@ -45,12 +45,13 @@ async function request(path: string, options: RequestInit = {}) {
 export const api = {
   bootstrap: () => request('/api/bootstrap'),
   setConfig: (body: any) => request('/api/config', { method: 'POST', body: JSON.stringify(body) }),
-  pickFolder: () => request('/api/pick-folder', { method: 'POST' }),
+  pickFolder: (purpose: 'wechat' | 'archive' = 'wechat') =>
+    request('/api/pick-folder', { method: 'POST', body: JSON.stringify({ purpose }) }),
   locateWechat: () => request('/api/locate-wechat', { method: 'POST' }),
   startKeys: (account: string) =>
     request('/api/keys', { method: 'POST', body: JSON.stringify({ account }) }),
-  startCore: (account: string) =>
-    request('/api/core', { method: 'POST', body: JSON.stringify({ account }) }),
+  startCore: (account: string, coreOnly = false) =>
+    request('/api/core', { method: 'POST', body: JSON.stringify({ account, core_only: coreOnly }) }),
   prepare: (account: string, targets: string[], kinds: string[], allowStickerDownload: boolean, workers?: number) =>
     request('/api/prepare', {
       method: 'POST',
@@ -72,10 +73,10 @@ export const api = {
     }),
   sessions: (account: string) =>
     request('/api/sessions?account=' + encodeURIComponent(account)),
-  refreshSessions: (account: string) =>
+  refreshSessions: (account: string, sessionType: 'all' | 'group' | 'single' | 'public' = 'all') =>
     request('/api/sessions/refresh', {
       method: 'POST',
-      body: JSON.stringify({ account }),
+      body: JSON.stringify({ account, session_type: sessionType }),
     }),
   chat: (
     account: string,
@@ -106,6 +107,8 @@ export const api = {
       '&username=' + encodeURIComponent(username) + '&offset=' + offset + '&limit=' + limit),
   startExport: (body: any) =>
     request('/api/export', { method: 'POST', body: JSON.stringify(body) }),
+  startMerge: (body: any) =>
+    request('/api/merge', { method: 'POST', body: JSON.stringify(body) }),
   job: (id: string) => request('/api/jobs/' + id),
   cancelJob: (id: string) =>
     request('/api/jobs/' + id + '/cancel', { method: 'POST' }),
