@@ -1,0 +1,41 @@
+# Local environments and generated assets
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.pip-cache/
+.test-temp/
+node_modules/
+webui/node_modules/
+webui/.npm-cache/
+webui/dist/
+
+# Private runtime data (including any nested account copies)
+data/
+media/
+exports/
+config.json
+keys.json
+prepared.json
+.runtime_url
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+
+# Build outputs and optional external binaries
+build/
+dist/
+release-build/
+build-portable-custom/
+dist_runtime_backup/
+packaging/ffmpeg/
+packaging/everything/
+
+# Editor and operating system state
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
